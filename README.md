@@ -14,9 +14,12 @@ rejects, and publishes a monthly rollup plus daily golden/death crossover signal
 | `04_inline_checks.py` | Synthetic-row Spark checks of the Silver rules and Gold crossover math (not the live tables). |
 | `fetch_yahoo.py` | Yahoo Finance snapshot downloader (kept next to Bronze). |
 | `lib/bar_quality.py` | Shared PySpark validation and crossover logic used by Silver, Gold and the checks. |
-| `databricks.yml` | Databricks bundle with the `stock_pipeline` job (`bronze → silver → gold`, `depends_on`). |
+| `databricks.yml` | Databricks bundle with the `stock_pipeline` job (`bronze → silver → gold`, `depends_on`) and include of dashboard/Genie resources. |
 | `job_stock_pipeline.yml` | The same job definition as a standalone YAML file. |
+| `resources/stock_bars_dashboard.yml` | AI/BI dashboard (Overview, Crossovers, Data quality, Filters) over the prefixed Silver and Gold tables. |
+| `resources/stock_bars_genie.yml` | Genie Agent definition (tables, descriptions, joins, instructions, sample questions and example SQL). |
 | `config.py`, `.env.example` | Local settings helper and template; real values live in the gitignored `.env`. |
+| `scripts/apply_metadata.py` | Adds the Unity Catalog table and column comments used by the dashboard and Genie Agent. |
 | `scripts/run_checks.py` | Runs the inline checks on local Spark and prints every table. |
 | `scripts/sql.py`, `scripts/gather_evidence.py`, `scripts/snapshot.py` | Helpers that query the published tables and compare replay snapshots. |
 | `tests/test_bar_quality.py` | pytest (local Spark) checks for the shared module. |
@@ -37,6 +40,7 @@ Prerequisites: a Databricks workspace with a writable Unity Catalog schema (the 
    # LAB_SCHEMA=<your writable schema>
    # LAB_PREFIX=stock_lab_dq
    # DATABRICKS_WAREHOUSE_ID=<your SQL warehouse id>
+   # BUNDLE_VAR_<catalog|schema|prefix|warehouse_id>=$LAB_* / $DATABRICKS_WAREHOUSE_ID
    ```
 
 2. Deploy and run from the repository root:
@@ -54,6 +58,16 @@ Prerequisites: a Databricks workspace with a writable Unity Catalog schema (the 
    The bundle uploads the root notebooks to the workspace and the job points at them; `lib/bar_quality.py`
    and `fetch_yahoo.py` sit next to the notebooks in the uploaded folder. The job tasks share one
    serverless environment (`stock_env`, `yfinance==1.9.0`).
+
+   The same `bundle deploy` also creates the AI/BI dashboard and Genie Agent from
+   `resources/stock_bars_dashboard.yml` and `resources/stock_bars_genie.yml`, using the
+   `catalog`, `schema`, `prefix` and `warehouse_id` variables from `.env` (`BUNDLE_VAR_*`).
+   Run `python scripts/apply_metadata.py` once to apply the Unity Catalog table and column
+   comments; the dashboard and Genie Agent both read the prefixed Silver, quarantine and Gold
+   tables (never Bronze). The dashboard is published to the bundle resource folder and the
+   Genie Agent appears in the Genie Agents list; grant viewers access to the warehouse and
+   tables and share the dashboard/agent from the workspace UI. The dev-mode resource names
+   include a `[dev <schema>]` prefix.
 
 * `--start` / `--end`: UTC-excluded end date. The run needs at least 201 accepted trading sessions
   per ticker to produce a crossover; the default 90-day range is too short, so pick ~13+ months

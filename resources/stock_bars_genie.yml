@@ -1,0 +1,287 @@
+# Genie Agent for the stock bars pipeline.
+# Table identifiers and example SQL use bundle variables so the deployed agent
+# always points at the catalog, schema and table prefix from your local .env.
+resources:
+  genie_agents:
+    stock_bars_genie:
+      display_name: Stock bars assistant
+      description: Answers questions about accepted daily Yahoo Finance bars, monthly
+        performance rollups, golden/death crossover signals, and quarantined-bar counts
+        for AAPL, MSFT and NVDA.
+      warehouse_id: "${var.warehouse_id}"
+      definition:
+        resources:
+          tables:
+          - identifier: "${var.catalog}.${var.schema}.${var.prefix}_gold_crossovers"
+            description: Golden and death crossover events built from Silver. One
+              row per source, symbol, bar_interval and event bar_date. signal_type
+              is 'golden_cross' or 'death_cross'. Events start at the 201st observed
+              session; equality on the current session does not signal.
+            column_configs:
+            - column: bar_date
+              description: Trading-session date of the crossover event.
+              enable_format_assistance: true
+            - column: bar_interval
+              description: Bar interval; '1d' for daily bars.
+              enable_entity_matching: true
+            - column: signal_type
+              description: 'Crossover type: golden_cross (SMA50 crosses above SMA200)
+                or death_cross (SMA50 crosses below SMA200).'
+              enable_entity_matching: true
+            - column: sma_200
+              description: 200-session simple moving average of close at bar_date,
+                in price units.
+              enable_format_assistance: true
+            - column: sma_50
+              description: 50-session simple moving average of close at bar_date,
+                in price units.
+              enable_format_assistance: true
+            - column: source
+              description: Data source; 'yahoo' for this pipeline.
+              enable_entity_matching: true
+            - column: symbol
+              description: Ticker symbol, for example AAPL, MSFT or NVDA.
+              enable_entity_matching: true
+          - identifier: "${var.catalog}.${var.schema}.${var.prefix}_gold_monthly"
+            description: Monthly rollup built from Silver only. One row per source,
+              symbol, bar_interval and bar_month; bar_month is the first day of the
+              month. close_change_pct is already a percentage (4.63 = +4.63%).
+            column_configs:
+            - column: bar_interval
+              description: Bar interval; '1d' for daily bars rolled into a month.
+              enable_entity_matching: true
+            - column: bar_month
+              description: First day of the month (date).
+              enable_format_assistance: true
+            - column: close_change_pct
+              description: Percent change from first_close to last_close for the month;
+                already multiplied by 100 (4.63 = +4.63%).
+              enable_format_assistance: true
+            - column: first_close
+              description: Close price on the first observed session in the month.
+              enable_format_assistance: true
+            - column: first_open
+              description: Open price on the first observed session in the month.
+              enable_format_assistance: true
+            - column: first_session
+              description: First observed trading session in the month.
+              enable_format_assistance: true
+            - column: last_close
+              description: Close price on the last observed session in the month.
+              enable_format_assistance: true
+            - column: last_session
+              description: Last observed trading session in the month.
+              enable_format_assistance: true
+            - column: observed_sessions
+              description: Number of accepted trading sessions in the month.
+              enable_format_assistance: true
+            - column: period_high
+              description: Highest high price across observed sessions in the month.
+              enable_format_assistance: true
+            - column: period_low
+              description: Lowest low price across observed sessions in the month.
+              enable_format_assistance: true
+            - column: source
+              description: Data source; 'yahoo' for this pipeline.
+              enable_entity_matching: true
+            - column: symbol
+              description: Ticker symbol, for example AAPL, MSFT or NVDA.
+              enable_entity_matching: true
+            - column: total_volume
+              description: Sum of volume across observed sessions in the month.
+              enable_format_assistance: true
+          - identifier: "${var.catalog}.${var.schema}.${var.prefix}_quarantine"
+            description: Rejected bars from Silver validation. One row per rejected
+              bar with one reject_reason; never feeds Silver or Gold. The raw payload
+              is stored in Bronze, not here.
+            column_configs:
+            - column: bar_date
+              description: Parsed session date when available; null when the raw date
+                could not be parsed.
+              enable_format_assistance: true
+            - column: bar_interval
+              description: Bar interval; '1d' for daily bars.
+              enable_entity_matching: true
+            - column: batch_id
+              description: Bronze batch ID that produced the rejected row.
+            - column: close
+              description: Parsed closing price, or null when unavailable.
+              enable_format_assistance: true
+            - column: high
+              description: Parsed high price, or null when unavailable.
+              enable_format_assistance: true
+            - column: low
+              description: Parsed low price, or null when unavailable.
+              enable_format_assistance: true
+            - column: open
+              description: Parsed opening price, or null when unavailable.
+              enable_format_assistance: true
+            - column: raw_date
+              description: Raw date string as received in the source payload.
+              enable_format_assistance: true
+            - column: reject_reason
+              description: 'Single rejection reason: missing_or_unparseable_record,
+                invalid_session_date, invalid_ohlcv, weekend_session, fractional_volume,
+                or conflicting_bar_key.'
+              enable_entity_matching: true
+            - column: source
+              description: Data source; 'yahoo' for this pipeline.
+              enable_entity_matching: true
+            - column: symbol
+              description: Ticker symbol from the source record.
+              enable_entity_matching: true
+            - column: volume
+              description: Parsed volume, or null when unavailable.
+              enable_format_assistance: true
+          - identifier: "${var.catalog}.${var.schema}.${var.prefix}_silver"
+            description: Accepted daily Yahoo Finance bars after Silver validation.
+              One row per source, symbol, bar_interval and bar_date. Includes zero-volume
+              bars (volume = 0 is a warning, not a reject).
+            column_configs:
+            - column: bar_date
+              description: Trading-session date.
+              enable_format_assistance: true
+            - column: bar_interval
+              description: Bar interval; '1d' for daily bars.
+              enable_entity_matching: true
+            - column: close
+              description: Closing price for the session, in price units.
+              enable_format_assistance: true
+            - column: high
+              description: Highest price during the session, in price units.
+              enable_format_assistance: true
+            - column: low
+              description: Lowest price during the session, in price units.
+              enable_format_assistance: true
+            - column: open
+              description: Opening price for the session, in price units.
+              enable_format_assistance: true
+            - column: source
+              description: Data source; 'yahoo' for this pipeline.
+              enable_entity_matching: true
+            - column: symbol
+              description: Ticker symbol, for example AAPL, MSFT or NVDA.
+              enable_entity_matching: true
+            - column: volume
+              description: Session volume in shares. Zero is accepted; fractional
+                volume on a Yahoo daily bar is rejected.
+              enable_format_assistance: true
+        instructions:
+          text_instruction:
+            id: 6fb94fcc43e785edfb091849b0431fc9
+            content: |
+              Use the Silver table for daily prices, volumes and exact trading-session dates.
+              Use the Gold monthly table for month-level questions; it is built from Silver and has one row per source, symbol, bar_interval and bar_month.
+              Use the Gold crossovers table for golden/death crossover events; it has one row per event.
+              Use the quarantine table for rejected bars only; each rejected row has one reject_reason and never feeds Silver or Gold.
+              Never use Bronze tables or unrelated tables in the schema.
+              close_change_pct is already a percentage (4.63 means +4.63%), not a fraction. Divide by 100 only when a 0-1 fraction is needed.
+              signal_type is 'golden_cross' or 'death_cross'. A signal requires 200 complete prior sessions plus the current session, so the first possible signal is session 201. Equality of SMA50 and SMA200 on the current session produces no signal.
+              Zero-volume bars are accepted into Silver and Gold; do not exclude them unless the user asks for positive-volume bars only.
+              bar_date is the trading-session date. bar_month is the first day of the month; join daily Silver rows to a month with trunc(s.bar_date, 'MONTH') = bar_month.
+              Resolve "latest" or "last month" relative to max(bar_date) in Silver (or the relevant table), not today's date.
+              Round computed ratios and percentages to 2 decimal places.
+          example_question_sqls:
+          - id: 0e4ecdcb566a6abe2f46c7acc0a8fb11
+            question: Which months had the highest returns?
+            sql: |
+              SELECT symbol, bar_month, observed_sessions,
+                     round(close_change_pct, 2) AS close_change_pct
+              FROM ${var.catalog}.${var.schema}.${var.prefix}_gold_monthly
+              ORDER BY close_change_pct DESC
+              LIMIT 10
+          - id: 3c6e7524b99de21acd9dad97d54b98ab
+            question: Show all golden and death crosses
+            sql: |
+              SELECT symbol, bar_date, signal_type,
+                     round(sma_50, 2) AS sma_50, round(sma_200, 2) AS sma_200
+              FROM ${var.catalog}.${var.schema}.${var.prefix}_gold_crossovers
+              ORDER BY bar_date DESC
+          - id: 582473600558ed5187114c324be21dd3
+            question: What is the latest 50-session and 200-session SMA for each ticker?
+            sql: |
+              WITH ranked AS (
+                SELECT symbol, bar_date, close,
+                       avg(close) OVER (PARTITION BY symbol ORDER BY bar_date
+                                        ROWS BETWEEN 49 PRECEDING AND CURRENT ROW) AS sma_50,
+                       avg(close) OVER (PARTITION BY symbol ORDER BY bar_date
+                                        ROWS BETWEEN 199 PRECEDING AND CURRENT ROW) AS sma_200,
+                       row_number() OVER (PARTITION BY symbol ORDER BY bar_date DESC) AS rn
+                FROM ${var.catalog}.${var.schema}.${var.prefix}_silver
+                WHERE source = 'yahoo' AND bar_interval = '1d'
+              )
+              SELECT symbol, bar_date, round(close, 2) AS close,
+                     round(sma_50, 2) AS sma_50, round(sma_200, 2) AS sma_200
+              FROM ranked
+              WHERE rn = 1
+              ORDER BY symbol
+          - id: ac141675375fed6d39356d31cf351e7f
+            question: What are the latest close and daily move for each ticker?
+            sql: |
+              WITH closes AS (
+                SELECT symbol, bar_date, close,
+                       lag(close) OVER (PARTITION BY symbol ORDER BY bar_date) AS prev_close
+                FROM ${var.catalog}.${var.schema}.${var.prefix}_silver
+                WHERE source = 'yahoo' AND bar_interval = '1d'
+              ), ranked AS (
+                SELECT *, row_number() OVER (PARTITION BY symbol ORDER BY bar_date DESC) AS rn
+                FROM closes
+              )
+              SELECT symbol, bar_date, round(close, 2) AS close,
+                     round((close / prev_close - 1) * 100, 2) AS daily_change_pct
+              FROM ranked
+              WHERE rn = 1
+              ORDER BY symbol
+          - id: e9208d00ae19b0c9c41a7491c2260a69
+            question: How many bars were quarantined or had zero volume?
+            sql: |
+              SELECT 'accepted_bars' AS metric, count(*) AS metric_value
+              FROM ${var.catalog}.${var.schema}.${var.prefix}_silver
+              UNION ALL
+              SELECT 'quarantined_bars', count(*)
+              FROM ${var.catalog}.${var.schema}.${var.prefix}_quarantine
+              UNION ALL
+              SELECT 'zero_volume_bars', count(*)
+              FROM ${var.catalog}.${var.schema}.${var.prefix}_silver WHERE volume = 0
+              UNION ALL
+              SELECT 'crossovers', count(*)
+              FROM ${var.catalog}.${var.schema}.${var.prefix}_gold_crossovers
+          join_specs:
+          - id: 9188e9234c3c58cc583dccb00f221006
+            left:
+              identifier: "${var.catalog}.${var.schema}.${var.prefix}_gold_monthly"
+              alias: m
+            right:
+              identifier: "${var.catalog}.${var.schema}.${var.prefix}_silver"
+              alias: s
+            sql: m.source = s.source AND m.symbol = s.symbol AND m.bar_interval =
+              s.bar_interval AND m.bar_month = trunc(s.bar_date, 'MONTH')
+            relationship_type: GENIE_AGENT_JOIN_RELATIONSHIP_TYPE_ONE_TO_MANY
+            comment: Join a monthly Gold row to its daily Silver sessions.
+            instruction: Use when a monthly metric must be compared with daily prices
+              or volumes; one gold_monthly row matches many silver rows.
+          - id: a1f9e45f2f8d3b1494dfff98bb598a66
+            left:
+              identifier: "${var.catalog}.${var.schema}.${var.prefix}_gold_crossovers"
+              alias: c
+            right:
+              identifier: "${var.catalog}.${var.schema}.${var.prefix}_silver"
+              alias: s
+            sql: c.source = s.source AND c.symbol = s.symbol AND c.bar_interval =
+              s.bar_interval AND c.bar_date = s.bar_date
+            relationship_type: GENIE_AGENT_JOIN_RELATIONSHIP_TYPE_ONE_TO_ONE
+            comment: Join a crossover event to the Silver bar on the same session.
+            instruction: Use when a crossover event needs the same session's open,
+              high, low, close or volume from Silver.
+        config:
+          sample_questions:
+          - id: 1542473687da04173c4523a007c1a57d
+            question: How many bars were quarantined or had zero volume?
+          - id: 486da917927dc69440059eab4e5b6875
+            question: Show all golden and death crosses
+          - id: 62ba53f89310287debd87fafd19af62e
+            question: Which months had the highest returns?
+          - id: a2245f9f4a2603cd5ce8701dbda9a7d9
+            question: What are the latest close and daily move for each ticker?
+          - id: cc5a99fa4ed7f068f14889054494fb52
+            question: What is the latest 50-session and 200-session SMA for each ticker?

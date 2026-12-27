@@ -1,0 +1,757 @@
+# AI/BI (Lakeview) dashboard for the stock bars pipeline.
+#
+# The dashboard is defined inline so bundle variables (${var.catalog},
+# ${var.schema}, ${var.prefix}) are substituted at deploy time. Dataset SQL uses
+# bare table names; databricks.yml supplies the catalog and schema through
+# dataset_catalog / dataset_schema.
+resources:
+  dashboards:
+    stock_bars_dashboard:
+      display_name: "Stock bars — DQ & crossovers"
+      warehouse_id: ${var.warehouse_id}
+      dataset_catalog: ${var.catalog}
+      dataset_schema: ${var.schema}
+      serialized_dashboard:
+        datasets:
+          - name: ds_quality_counts
+            displayName: Quality and coverage counts
+            queryLines:
+              - |-
+                SELECT
+                  (SELECT COUNT(*) FROM ${var.prefix}_silver) AS accepted_bars,
+                  (SELECT COUNT(DISTINCT symbol) FROM ${var.prefix}_silver) AS tickers,
+                  (SELECT COUNT(*) FROM ${var.prefix}_quarantine) AS quarantined_bars,
+                  (SELECT COUNT(*) FROM ${var.prefix}_silver WHERE volume = 0) AS zero_volume_bars,
+                  (SELECT COUNT(*) FROM ${var.prefix}_gold_crossovers) AS crossovers
+
+          - name: ds_daily_prices
+            displayName: Daily prices and SMAs
+            queryLines:
+              - |-
+                SELECT
+                  s.bar_date,
+                  s.symbol,
+                  s.close,
+                  s.volume,
+                  AVG(s.close) OVER (PARTITION BY s.symbol ORDER BY s.bar_date ROWS BETWEEN 49 PRECEDING AND CURRENT ROW) AS sma_50,
+                  AVG(s.close) OVER (PARTITION BY s.symbol ORDER BY s.bar_date ROWS BETWEEN 199 PRECEDING AND CURRENT ROW) AS sma_200
+                FROM ${var.prefix}_silver s
+                WHERE s.source = 'yahoo' AND s.bar_interval = '1d'
+                ORDER BY s.bar_date
+
+          - name: ds_monthly_performance
+            displayName: Monthly performance
+            queryLines:
+              - |-
+                SELECT
+                  m.bar_month,
+                  m.bar_month AS bar_date,
+                  m.symbol,
+                  m.observed_sessions,
+                  m.total_volume,
+                  m.period_high,
+                  m.period_low,
+                  ROUND(m.close_change_pct / 100.0, 6) AS close_return
+                FROM ${var.prefix}_gold_monthly m
+                WHERE m.source = 'yahoo' AND m.bar_interval = '1d'
+                ORDER BY m.bar_month, m.symbol
+
+          - name: ds_latest_snapshot
+            displayName: Latest session snapshot
+            queryLines:
+              - |-
+                WITH prices AS (
+                  SELECT
+                    s.symbol,
+                    s.bar_date,
+                    s.close,
+                    AVG(s.close) OVER (PARTITION BY s.symbol ORDER BY s.bar_date ROWS BETWEEN 49 PRECEDING AND CURRENT ROW) AS sma_50,
+                    AVG(s.close) OVER (PARTITION BY s.symbol ORDER BY s.bar_date ROWS BETWEEN 199 PRECEDING AND CURRENT ROW) AS sma_200,
+                    LAG(s.close) OVER (PARTITION BY s.symbol ORDER BY s.bar_date) AS prev_close,
+                    ROW_NUMBER() OVER (PARTITION BY s.symbol ORDER BY s.bar_date DESC) AS rn
+                  FROM ${var.prefix}_silver s
+                  WHERE s.source = 'yahoo' AND s.bar_interval = '1d'
+                )
+                SELECT
+                  symbol,
+                  bar_date,
+                  ROUND(close, 2) AS close,
+                  ROUND((close / prev_close - 1) * 100, 2) AS daily_change_pct,
+                  ROUND(sma_50, 2) AS sma_50,
+                  ROUND(sma_200, 2) AS sma_200
+                FROM prices
+                WHERE rn = 1
+                ORDER BY symbol
+
+          - name: ds_crossovers
+            displayName: Crossover events
+            queryLines:
+              - |-
+                SELECT
+                  c.bar_date,
+                  c.symbol,
+                  c.signal_type,
+                  ROUND(c.sma_50, 2) AS sma_50,
+                  ROUND(c.sma_200, 2) AS sma_200,
+                  ROUND(s.close, 2) AS close
+                FROM ${var.prefix}_gold_crossovers c
+                LEFT JOIN ${var.prefix}_silver s
+                  ON s.source = c.source
+                 AND s.symbol = c.symbol
+                 AND s.bar_interval = c.bar_interval
+                 AND s.bar_date = c.bar_date
+                WHERE c.source = 'yahoo' AND c.bar_interval = '1d'
+                ORDER BY c.bar_date DESC
+
+          - name: ds_quarantine_reasons
+            displayName: Quarantined bars by reason
+            queryLines:
+              - |-
+                SELECT
+                  r.reject_reason,
+                  COALESCE(q.rejected_bars, 0) AS rejected_bars
+                FROM (VALUES
+                  ('missing_or_unparseable_record'),
+                  ('invalid_session_date'),
+                  ('invalid_ohlcv'),
+                  ('weekend_session'),
+                  ('fractional_volume'),
+                  ('conflicting_bar_key')
+                ) AS r(reject_reason)
+                LEFT JOIN (
+                  SELECT reject_reason, COUNT(*) AS rejected_bars
+                  FROM ${var.prefix}_quarantine
+                  GROUP BY reject_reason
+                ) q ON q.reject_reason = r.reject_reason
+                ORDER BY rejected_bars DESC, r.reject_reason
+
+          - name: ds_quarantine_rows
+            displayName: Quarantine detail
+            queryLines:
+              - |-
+                SELECT
+                  batch_id,
+                  symbol,
+                  bar_date,
+                  raw_date,
+                  reject_reason,
+                  bar_interval
+                FROM ${var.prefix}_quarantine
+                ORDER BY reject_reason, symbol, raw_date
+                LIMIT 200
+
+        pages:
+          - name: overview
+            displayName: Overview
+            pageType: PAGE_TYPE_CANVAS
+            layoutVersion: GRID_V1
+            layout:
+              - widget:
+                  name: overview_header
+                  multilineTextboxSpec:
+                    lines:
+                      - "# Stock bars — daily prices, monthly rollups and crossovers\n"
+                      - "\n"
+                      - "Silver holds accepted Yahoo Finance daily bars for AAPL, MSFT and NVDA. Gold rolls them into monthly performance and flags 50/200-session golden and death crosses. Use the Filters page to slice by session date, ticker or signal type.\n"
+                position: {x: 0, y: 0, width: 12, height: 2}
+
+              - widget:
+                  name: kpi_accepted_bars
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quality_counts
+                        fields:
+                          - {name: accepted_bars, expression: "`accepted_bars`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: counter
+                    encodings:
+                      value:
+                        fieldName: accepted_bars
+                        displayName: Accepted bars
+                        format:
+                          type: number
+                          decimalPlaces: {type: max, places: 0}
+                    frame: {showTitle: true, title: Accepted bars}
+                position: {x: 0, y: 2, width: 3, height: 3}
+
+              - widget:
+                  name: kpi_tickers
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quality_counts
+                        fields:
+                          - {name: tickers, expression: "`tickers`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: counter
+                    encodings:
+                      value:
+                        fieldName: tickers
+                        displayName: Tickers
+                        format:
+                          type: number
+                          decimalPlaces: {type: max, places: 0}
+                    frame: {showTitle: true, title: Tickers}
+                position: {x: 3, y: 2, width: 3, height: 3}
+
+              - widget:
+                  name: kpi_crossovers
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quality_counts
+                        fields:
+                          - {name: crossovers, expression: "`crossovers`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: counter
+                    encodings:
+                      value:
+                        fieldName: crossovers
+                        displayName: Crossover events
+                        format:
+                          type: number
+                          decimalPlaces: {type: max, places: 0}
+                    frame: {showTitle: true, title: Crossover events}
+                position: {x: 6, y: 2, width: 3, height: 3}
+
+              - widget:
+                  name: kpi_quarantined
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quality_counts
+                        fields:
+                          - {name: quarantined_bars, expression: "`quarantined_bars`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: counter
+                    encodings:
+                      value:
+                        fieldName: quarantined_bars
+                        displayName: Quarantined bars
+                        format:
+                          type: number
+                          decimalPlaces: {type: max, places: 0}
+                    frame: {showTitle: true, title: Quarantined bars}
+                position: {x: 9, y: 2, width: 3, height: 3}
+
+              - widget:
+                  name: price_trend
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_daily_prices
+                        fields:
+                          - {name: bar_date, expression: "`bar_date`"}
+                          - {name: symbol, expression: "`symbol`"}
+                          - {name: close, expression: "`close`"}
+                        disaggregated: true
+                  spec:
+                    version: 3
+                    widgetType: line
+                    encodings:
+                      x:
+                        fieldName: bar_date
+                        displayName: Session date
+                        scale: {type: temporal}
+                        axis: {title: Session date}
+                      y:
+                        fieldName: close
+                        displayName: Close price
+                        scale: {type: quantitative}
+                        axis: {title: Close price}
+                      color:
+                        fieldName: symbol
+                        displayName: Ticker
+                        scale:
+                          type: categorical
+                          mappings:
+                            - {value: AAPL, color: "#2563EB"}
+                            - {value: MSFT, color: "#10B981"}
+                            - {value: NVDA, color: "#F59E0B"}
+                    frame:
+                      showTitle: true
+                      title: Close price by ticker
+                      showDescription: true
+                      description: Daily closes from Silver; zero-volume sessions are included.
+                position: {x: 0, y: 5, width: 7, height: 6}
+
+              - widget:
+                  name: latest_snapshot
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_latest_snapshot
+                        fields:
+                          - {name: symbol, expression: "`symbol`"}
+                          - {name: bar_date, expression: "`bar_date`"}
+                          - {name: close, expression: "`close`"}
+                          - {name: daily_change_pct, expression: "`daily_change_pct`"}
+                          - {name: sma_50, expression: "`sma_50`"}
+                          - {name: sma_200, expression: "`sma_200`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: table
+                    encodings:
+                      columns:
+                        - {fieldName: symbol, displayName: Ticker}
+                        - {fieldName: bar_date, displayName: Session}
+                        - fieldName: close
+                          displayName: Close
+                          format: {type: number, decimalPlaces: {type: max, places: 2}}
+                        - fieldName: daily_change_pct
+                          displayName: Daily change (%)
+                          format: {type: number, decimalPlaces: {type: max, places: 2}}
+                        - fieldName: sma_50
+                          displayName: SMA 50
+                          format: {type: number, decimalPlaces: {type: max, places: 2}}
+                        - fieldName: sma_200
+                          displayName: SMA 200
+                          format: {type: number, decimalPlaces: {type: max, places: 2}}
+                    frame:
+                      showTitle: true
+                      title: Latest session by ticker
+                position: {x: 7, y: 5, width: 5, height: 6}
+
+              - widget:
+                  name: monthly_returns
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_monthly_performance
+                        fields:
+                          - {name: bar_month, expression: "`bar_month`"}
+                          - {name: symbol, expression: "`symbol`"}
+                          - {name: close_return, expression: "`close_return`"}
+                        disaggregated: true
+                  spec:
+                    version: 3
+                    widgetType: bar
+                    encodings:
+                      x:
+                        fieldName: bar_month
+                        displayName: Month
+                        scale: {type: temporal}
+                        axis: {title: Month}
+                      y:
+                        fieldName: close_return
+                        displayName: Monthly close return
+                        scale: {type: quantitative}
+                        axis: {title: Monthly close return}
+                        format: {type: number-percent, decimalPlaces: {type: max, places: 2}}
+                      color:
+                        fieldName: symbol
+                        displayName: Ticker
+                        scale:
+                          type: categorical
+                          mappings:
+                            - {value: AAPL, color: "#2563EB"}
+                            - {value: MSFT, color: "#10B981"}
+                            - {value: NVDA, color: "#F59E0B"}
+                    frame:
+                      showTitle: true
+                      title: Monthly close return by ticker
+                      showDescription: true
+                      description: Percent change from the first to the last accepted close in each month.
+                position: {x: 0, y: 11, width: 12, height: 6}
+
+          - name: crossovers
+            displayName: Crossovers
+            pageType: PAGE_TYPE_CANVAS
+            layoutVersion: GRID_V1
+            layout:
+              - widget:
+                  name: crossovers_header
+                  multilineTextboxSpec:
+                    lines:
+                      - "# Golden and death crosses\n"
+                      - "\n"
+                      - "Signals compare the 50-session and 200-session simple moving averages of Silver closes. A golden cross is a session where SMA50 moves from at or below SMA200 to above it; a death cross is the reverse. No signal is possible before the 201st observed session, and equality produces no signal.\n"
+                position: {x: 0, y: 0, width: 12, height: 2}
+
+              - widget:
+                  name: crossover_counts
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_crossovers
+                        fields:
+                          - {name: symbol, expression: "`symbol`"}
+                          - {name: signal_type, expression: "`signal_type`"}
+                          - {name: "count(bar_date)", expression: "COUNT(`bar_date`)"}
+                        disaggregated: false
+                  spec:
+                    version: 3
+                    widgetType: bar
+                    encodings:
+                      x:
+                        fieldName: symbol
+                        displayName: Ticker
+                        scale: {type: categorical}
+                        axis: {title: Ticker}
+                      y:
+                        fieldName: "count(bar_date)"
+                        displayName: Events
+                        scale: {type: quantitative}
+                        axis: {title: Events}
+                      color:
+                        fieldName: signal_type
+                        displayName: Signal
+                        scale:
+                          type: categorical
+                          mappings:
+                            - {value: golden_cross, color: "#10B981"}
+                            - {value: death_cross, color: "#EF4444"}
+                    frame:
+                      showTitle: true
+                      title: Crossover events by ticker and signal
+                position: {x: 0, y: 2, width: 12, height: 5}
+
+              - widget:
+                  name: crossovers_table
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_crossovers
+                        fields:
+                          - {name: bar_date, expression: "`bar_date`"}
+                          - {name: symbol, expression: "`symbol`"}
+                          - {name: signal_type, expression: "`signal_type`"}
+                          - {name: sma_50, expression: "`sma_50`"}
+                          - {name: sma_200, expression: "`sma_200`"}
+                          - {name: close, expression: "`close`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: table
+                    encodings:
+                      columns:
+                        - {fieldName: bar_date, displayName: Session}
+                        - {fieldName: symbol, displayName: Ticker}
+                        - {fieldName: signal_type, displayName: Signal}
+                        - fieldName: sma_50
+                          displayName: SMA 50
+                          format: {type: number, decimalPlaces: {type: max, places: 2}}
+                        - fieldName: sma_200
+                          displayName: SMA 200
+                          format: {type: number, decimalPlaces: {type: max, places: 2}}
+                        - fieldName: close
+                          displayName: Close
+                          format: {type: number, decimalPlaces: {type: max, places: 2}}
+                    frame:
+                      showTitle: true
+                      title: Crossover events
+                      showDescription: true
+                      description: Most recent events first; empty when no crossover occurred in the window.
+                position: {x: 0, y: 7, width: 12, height: 6}
+
+          - name: data_quality
+            displayName: Data quality
+            pageType: PAGE_TYPE_CANVAS
+            layoutVersion: GRID_V1
+            layout:
+              - widget:
+                  name: quality_header
+                  multilineTextboxSpec:
+                    lines:
+                      - "# Data quality\n"
+                      - "\n"
+                      - "Silver checks run in order: exact-duplicate collapse, baseline (missing_or_unparseable_record, invalid_session_date, invalid_ohlcv), weekend_session, fractional_volume, then conflicting_bar_key. Each rejected row gets one reason and never reaches Silver or Gold. Zero-volume bars are accepted with a warning.\n"
+                position: {x: 0, y: 0, width: 12, height: 2}
+
+              - widget:
+                  name: dq_kpi_accepted
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quality_counts
+                        fields:
+                          - {name: accepted_bars, expression: "`accepted_bars`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: counter
+                    encodings:
+                      value:
+                        fieldName: accepted_bars
+                        displayName: Accepted bars
+                        format:
+                          type: number
+                          decimalPlaces: {type: max, places: 0}
+                    frame: {showTitle: true, title: Accepted bars}
+                position: {x: 0, y: 2, width: 3, height: 3}
+
+              - widget:
+                  name: dq_kpi_zero_volume
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quality_counts
+                        fields:
+                          - {name: zero_volume_bars, expression: "`zero_volume_bars`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: counter
+                    encodings:
+                      value:
+                        fieldName: zero_volume_bars
+                        displayName: Zero-volume bars
+                        format:
+                          type: number
+                          decimalPlaces: {type: max, places: 0}
+                    frame:
+                      showTitle: true
+                      title: Zero-volume bars
+                      showDescription: true
+                      description: Accepted into Silver and Gold; warnings only.
+                position: {x: 3, y: 2, width: 3, height: 3}
+
+              - widget:
+                  name: dq_kpi_quarantined
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quality_counts
+                        fields:
+                          - {name: quarantined_bars, expression: "`quarantined_bars`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: counter
+                    encodings:
+                      value:
+                        fieldName: quarantined_bars
+                        displayName: Quarantined bars
+                        format:
+                          type: number
+                          decimalPlaces: {type: max, places: 0}
+                    frame: {showTitle: true, title: Quarantined bars}
+                position: {x: 6, y: 2, width: 3, height: 3}
+
+              - widget:
+                  name: dq_kpi_tickers
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quality_counts
+                        fields:
+                          - {name: tickers, expression: "`tickers`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: counter
+                    encodings:
+                      value:
+                        fieldName: tickers
+                        displayName: Tickers
+                        format:
+                          type: number
+                          decimalPlaces: {type: max, places: 0}
+                    frame: {showTitle: true, title: Tickers}
+                position: {x: 9, y: 2, width: 3, height: 3}
+
+              - widget:
+                  name: quarantine_by_reason
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quarantine_reasons
+                        fields:
+                          - {name: reject_reason, expression: "`reject_reason`"}
+                          - {name: rejected_bars, expression: "`rejected_bars`"}
+                        disaggregated: true
+                  spec:
+                    version: 3
+                    widgetType: bar
+                    encodings:
+                      x:
+                        fieldName: rejected_bars
+                        displayName: Rejected bars
+                        scale: {type: quantitative}
+                        axis: {title: Rejected bars}
+                      y:
+                        fieldName: reject_reason
+                        displayName: Reason
+                        scale: {type: categorical}
+                        axis: {title: Reject reason}
+                      color:
+                        fieldName: reject_reason
+                        displayName: Reason
+                        scale: {type: categorical}
+                    frame:
+                      showTitle: true
+                      title: Quarantined bars by reason
+                      showDescription: true
+                      description: All Silver rejection reasons, including zero counts.
+                position: {x: 0, y: 5, width: 6, height: 6}
+
+              - widget:
+                  name: quarantine_table
+                  queries:
+                    - name: main_query
+                      query:
+                        datasetName: ds_quarantine_rows
+                        fields:
+                          - {name: batch_id, expression: "`batch_id`"}
+                          - {name: symbol, expression: "`symbol`"}
+                          - {name: bar_date, expression: "`bar_date`"}
+                          - {name: raw_date, expression: "`raw_date`"}
+                          - {name: reject_reason, expression: "`reject_reason`"}
+                        disaggregated: true
+                  spec:
+                    version: 2
+                    widgetType: table
+                    encodings:
+                      columns:
+                        - {fieldName: symbol, displayName: Ticker}
+                        - {fieldName: bar_date, displayName: Session}
+                        - {fieldName: raw_date, displayName: Raw date}
+                        - {fieldName: reject_reason, displayName: Reject reason}
+                        - {fieldName: batch_id, displayName: Batch}
+                    frame:
+                      showTitle: true
+                      title: Quarantine detail
+                      showDescription: true
+                      description: Up to 200 rejected rows; expected to be empty on clean data.
+                position: {x: 6, y: 5, width: 6, height: 6}
+
+          - name: filters
+            displayName: Filters
+            pageType: PAGE_TYPE_GLOBAL_FILTERS
+            layoutVersion: GRID_V1
+            layout:
+              - widget:
+                  name: filter_session_date
+                  queries:
+                    - name: q_daily_date
+                      query:
+                        datasetName: ds_daily_prices
+                        fields:
+                          - {name: bar_date, expression: "`bar_date`"}
+                        disaggregated: false
+                    - name: q_monthly_date
+                      query:
+                        datasetName: ds_monthly_performance
+                        fields:
+                          - {name: bar_date, expression: "`bar_date`"}
+                        disaggregated: false
+                    - name: q_snapshot_date
+                      query:
+                        datasetName: ds_latest_snapshot
+                        fields:
+                          - {name: bar_date, expression: "`bar_date`"}
+                        disaggregated: false
+                    - name: q_crossovers_date
+                      query:
+                        datasetName: ds_crossovers
+                        fields:
+                          - {name: bar_date, expression: "`bar_date`"}
+                        disaggregated: false
+                    - name: q_quarantine_date
+                      query:
+                        datasetName: ds_quarantine_rows
+                        fields:
+                          - {name: bar_date, expression: "`bar_date`"}
+                        disaggregated: false
+                  spec:
+                    version: 2
+                    widgetType: filter-date-range-picker
+                    encodings:
+                      fields:
+                        - {fieldName: bar_date, displayName: Session date, queryName: q_daily_date}
+                        - {fieldName: bar_date, displayName: Session date, queryName: q_monthly_date}
+                        - {fieldName: bar_date, displayName: Session date, queryName: q_snapshot_date}
+                        - {fieldName: bar_date, displayName: Session date, queryName: q_crossovers_date}
+                        - {fieldName: bar_date, displayName: Session date, queryName: q_quarantine_date}
+                    frame: {showTitle: true, title: Session date}
+                position: {x: 0, y: 0, width: 4, height: 2}
+
+              - widget:
+                  name: filter_symbol
+                  queries:
+                    - name: q_daily_symbol
+                      query:
+                        datasetName: ds_daily_prices
+                        fields:
+                          - {name: symbol, expression: "`symbol`"}
+                        disaggregated: false
+                    - name: q_monthly_symbol
+                      query:
+                        datasetName: ds_monthly_performance
+                        fields:
+                          - {name: symbol, expression: "`symbol`"}
+                        disaggregated: false
+                    - name: q_snapshot_symbol
+                      query:
+                        datasetName: ds_latest_snapshot
+                        fields:
+                          - {name: symbol, expression: "`symbol`"}
+                        disaggregated: false
+                    - name: q_crossovers_symbol
+                      query:
+                        datasetName: ds_crossovers
+                        fields:
+                          - {name: symbol, expression: "`symbol`"}
+                        disaggregated: false
+                    - name: q_quarantine_symbol
+                      query:
+                        datasetName: ds_quarantine_rows
+                        fields:
+                          - {name: symbol, expression: "`symbol`"}
+                        disaggregated: false
+                  spec:
+                    version: 2
+                    widgetType: filter-multi-select
+                    encodings:
+                      fields:
+                        - {fieldName: symbol, displayName: Ticker, queryName: q_daily_symbol}
+                        - {fieldName: symbol, displayName: Ticker, queryName: q_monthly_symbol}
+                        - {fieldName: symbol, displayName: Ticker, queryName: q_snapshot_symbol}
+                        - {fieldName: symbol, displayName: Ticker, queryName: q_crossovers_symbol}
+                        - {fieldName: symbol, displayName: Ticker, queryName: q_quarantine_symbol}
+                    frame: {showTitle: true, title: Ticker}
+                position: {x: 4, y: 0, width: 4, height: 2}
+
+              - widget:
+                  name: filter_signal_type
+                  queries:
+                    - name: q_crossovers_signal
+                      query:
+                        datasetName: ds_crossovers
+                        fields:
+                          - {name: signal_type, expression: "`signal_type`"}
+                        disaggregated: false
+                  spec:
+                    version: 2
+                    widgetType: filter-multi-select
+                    encodings:
+                      fields:
+                        - {fieldName: signal_type, displayName: Signal, queryName: q_crossovers_signal}
+                    frame: {showTitle: true, title: Signal type}
+                position: {x: 8, y: 0, width: 4, height: 2}
+
+        uiSettings:
+          theme:
+            canvasBackgroundColor: {light: "#F8FAFC", dark: "#0F172A"}
+            widgetBackgroundColor: {light: "#FFFFFF", dark: "#1E293B"}
+            widgetBorderColor: {light: "#E2E8F0", dark: "#334155"}
+            fontColor: {light: "#0F172A", dark: "#F1F5F9"}
+            selectionColor: {light: "#2563EB", dark: "#60A5FA"}
+            visualizationColors:
+              - "#2563EB"
+              - "#10B981"
+              - "#F59E0B"
+              - "#EF4444"
+              - "#8B5CF6"
+              - "#06B6D4"
+            widgetHeaderAlignment: LEFT

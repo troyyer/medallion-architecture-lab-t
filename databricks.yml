@@ -1,4 +1,5 @@
-# Declarative Automation Bundle: deploys the stock_pipeline job in job_stock_pipeline.yml.
+# Declarative Automation Bundle: deploys the stock_pipeline job and the
+# AI/BI dashboard + Genie Agent in resources/.
 # The workspace host and identity come from your Databricks CLI profile (`databricks auth login`
 # or ~/.databrickscfg), not from this file.
 bundle:
@@ -6,6 +7,18 @@ bundle:
 
 include:
   - job_stock_pipeline.yml
+  - resources/stock_bars_dashboard.yml
+  - resources/stock_bars_genie.yml
+
+variables:
+  catalog:
+    description: Target Unity Catalog
+  schema:
+    description: Target schema
+  prefix:
+    description: Table name prefix
+  warehouse_id:
+    description: SQL warehouse for the dashboard and Genie Agent
 
 targets:
   dev:

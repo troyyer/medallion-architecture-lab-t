@@ -18,17 +18,19 @@ resources:
 
       parameters:
         - name: catalog
-          default: main
+          default: ${var.catalog}
+
         - name: schema
-          default: default
+          default: ${var.schema}
+
         - name: prefix
-          default: stock_lab
+          default: ${var.prefix}
         - name: symbols
           default: "AAPL,MSFT,NVDA"
         - name: start
           default: "2025-01-02"
         - name: end
-          default: "2026-01-01"
+          default: "2026-12-01"
         - name: inject_bad_bar
           default: "no"
         - name: run_storage_lab
