@@ -39,12 +39,12 @@ cells. Full details, including local checks, are in [`README.md`](README.md).
 
 | What | Result |
 | --- | --- |
-| Live run | job run `954876800550141`, all three tasks SUCCESS |
+| Live run | job `972644808480227`, run `232689396446054`, all three tasks SUCCESS |
 | Bronze | 3 snapshots for `batch_id 3ba4ee0d…d22b` (AAPL, MSFT, NVDA) |
 | Silver | 271 accepted bars per ticker, 0 duplicate keys, 0 quarantined rows, `zero_volume` warnings = 0 |
 | Gold monthly | AAPL 2025-03: 21 sessions / 1.1152395E9 volume, matches Silver |
 | Gold crossovers | 0 live events (none in the window); table published |
-| Replay | identical row counts and full-table digests for Silver, quarantine, monthly Gold and crossovers |
+| Replay | run `735024966803670` with `--replay_batch_id`: Bronze skipped Yahoo; identical row counts and full-table digests for Silver, quarantine, monthly Gold and crossovers |
 | Inline checks | weekend + fractional volume → `weekend_session` only; weekday fractional → `fractional_volume`; zero-volume accepted (1 session, 0 volume); golden and death crosses, warm-up, same-side and equality rules |
 | Diagram | [`lake-flow.md`](lake-flow.md), [`lake-flow.png`](lake-flow.png) |
 

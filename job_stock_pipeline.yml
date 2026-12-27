@@ -54,6 +54,7 @@ resources:
               symbols: "{{job.parameters.symbols}}"
               start: "{{job.parameters.start}}"
               end: "{{job.parameters.end}}"
+              replay_batch_id: "{{job.parameters.replay_batch_id}}"
           environment_key: stock_env
 
         - task_key: silver

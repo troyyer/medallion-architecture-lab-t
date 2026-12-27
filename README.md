@@ -58,8 +58,8 @@ Prerequisites: a Databricks workspace with a writable Unity Catalog schema (the 
 * `--start` / `--end`: UTC-excluded end date. The run needs at least 201 accepted trading sessions
   per ticker to produce a crossover; the default 90-day range is too short, so pick ~13+ months
   (the example yields 271 sessions per ticker).
-* `--replay_batch_id <batch_id>`: replay Silver and Gold from the saved Bronze snapshot without
-  calling Yahoo.
+* `--replay_batch_id <batch_id>`: Bronze verifies the saved snapshot and hands its batch ID to
+  Silver without calling Yahoo; Silver re-merges that batch and Gold rebuilds.
 
 ### Run it from a notebook instead
 

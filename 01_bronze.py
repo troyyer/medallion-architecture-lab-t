@@ -6,6 +6,8 @@
 # MAGIC `fetch_yahoo.py` alongside this notebook as a Python workspace file.
 # MAGIC When run from the job, the batch ID is passed to Silver through the task value
 # MAGIC `batch_id`; when run by hand, copy the printed batch ID into Silver.
+# MAGIC Set `replay_batch_id` (job parameter `--replay_batch_id`) to reuse a saved snapshot and
+# MAGIC skip the Yahoo download.
 
 # COMMAND ----------
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
@@ -15,6 +17,7 @@ dbutils.widgets.text("prefix", "stock_lab")
 dbutils.widgets.text("symbols", "AAPL,MSFT,NVDA")
 dbutils.widgets.text("start", "")
 dbutils.widgets.text("end", "")
+dbutils.widgets.text("replay_batch_id", "")
 
 # COMMAND ----------
 import re
@@ -29,6 +32,24 @@ if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", x) for x in (catalog, sch
 if catalog.lower() in {"hive_metastore", "spark_catalog"}:
     raise ValueError("Set the catalog widget to a writable Unity Catalog catalog from Catalog Explorer.")
 bronze = f"`{catalog}`.`{schema}`.{prefix}_bronze"
+
+# COMMAND ----------
+# Replay: reuse a saved Bronze snapshot without calling Yahoo. Verify it exists, hand its ID
+# to Silver through the task value, and stop this notebook.
+replay_batch_id = dbutils.widgets.get("replay_batch_id").strip()
+if replay_batch_id:
+    if not re.fullmatch(r"[0-9a-f]{64}", replay_batch_id):
+        raise ValueError("replay_batch_id must be the 64-character lowercase hex ID from Bronze.")
+    if not spark.catalog.tableExists(f"{catalog}.{schema}.{prefix}_bronze"):
+        raise ValueError(f"Bronze table {bronze} does not exist; run Bronze once before replaying.")
+    saved = spark.table(bronze).where(F.col("batch_id") == replay_batch_id)
+    if not saved.take(1):
+        raise ValueError(f"Bronze batch {replay_batch_id} was not found in {bronze}.")
+    dbutils.jobs.taskValues.set(key="batch_id", value=replay_batch_id)
+    print(f"Replaying saved Bronze batch {replay_batch_id}: Yahoo download skipped.")
+    display(saved.select("source", "symbol", "requested_from", "requested_to_exclusive", "fetched_at")
+            .orderBy("symbol"))
+    dbutils.notebook.exit(f"replay {replay_batch_id}")
 
 # COMMAND ----------
 page_fields = ("batch_id", "source", "symbol", "bar_interval", "requested_from",

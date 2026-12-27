@@ -22,15 +22,21 @@ regenerated with `python scripts/run_checks.py`.
 | inject_bad_bar | `no` |
 | run_storage_lab | `no` |
 | Bronze `batch_id` | `3ba4ee0d9596830ea31aaf276b9ea3e3a510fdb160c82341104e24d73829d22b` |
-| Job | `[dev] Yahoo Finance stock bars` (id `794370864960240`) |
-| Live run | `https://dbc-7b106152-caf3.cloud.databricks.com/jobs/794370864960240/runs/954876800550141` — SUCCESS (bronze `991738763294364`, silver `802381501427018`, gold `405808568396386`) |
-| Replay run | `https://dbc-7b106152-caf3.cloud.databricks.com/jobs/794370864960240/runs/708596117362497` — SUCCESS with `--replay_batch_id 3ba4ee0d…d22b` (bronze `579294088371086`, silver `1107001248689129`, gold `141566291854012`); Bronze skipped the Yahoo download. |
+| Job | `[dev] Yahoo Finance stock bars` (id `972644808480227`) |
+| Live run | `https://dbc-7b106152-caf3.cloud.databricks.com/jobs/972644808480227/runs/232689396446054` — SUCCESS (bronze `235712665723024`, silver `795131638739540`, gold `537368252999251`) |
+| Replay run | `https://dbc-7b106152-caf3.cloud.databricks.com/jobs/972644808480227/runs/735024966803670` — SUCCESS with `--replay_batch_id 3ba4ee0d…d22b` (bronze `354985223539161`, silver `722489052237745`, gold `296625221112879`); Bronze returned `replay 3ba4ee0d…d22b` and skipped the Yahoo download. |
 
 Why this schema: the account can read `main.default` but `CREATE TABLE` there fails with
 `PERMISSION_DENIED` (observed on the first Bronze attempt, run `717365212245195`; in that run
 Silver and Gold were `SKIPPED / UPSTREAM_FAILED`, which also confirms the dependency chain). The
 student schema in `bootcamp_students` is owned by the running user and carries the tables; the
 catalog/schema are supplied from the local `.env`, not from the committed code.
+
+Earlier development job (history only): the preliminary runs were made by job `794370864960240`
+(the earlier `medallion_arch_trial` bundle, since removed), including live run `954876800550141`
+and replay attempt `708596117362497`. That replay attempt did not skip the Yahoo download because
+`replay_batch_id` was not yet wired into Bronze. Job `794370864960240` has no schedule and is kept
+only as run history; every run cited below is from job `972644808480227`.
 
 Launch command (from the repository root, with `.env` holding the catalog/schema/prefix):
 
@@ -50,7 +56,7 @@ databricks bundle run stock_pipeline -t dev -- \
   --replay_batch_id 3ba4ee0d9596830ea31aaf276b9ea3e3a510fdb160c82341104e24d73829d22b
 ```
 
-Job task states of the live run (`jobs get-run 954876800550141`):
+Job task states of the live run (`jobs get-run 232689396446054`):
 `bronze` SUCCESS → `silver` SUCCESS → `gold` SUCCESS. Task dependencies are `silver.depends_on =
 [ bronze ]` and `gold.depends_on = [ silver ]`, and Silver receives `batch_id` from
 `{{tasks.bronze.values.batch_id}}`.
@@ -62,9 +68,9 @@ FROM bootcamp_students.<schema>.stock_lab_dq_bronze WHERE batch_id = '3ba4ee…d
 
 | source | symbol | requested_from | requested_to_exclusive | fetched_at | payload_chars |
 | --- | --- | --- | --- | --- | --- |
-| yahoo | AAPL | 2024-12-01 | 2026-01-01 | 2026-12-27T03:06:17.788549+00:00 | 41385 |
-| yahoo | MSFT | 2024-12-01 | 2026-01-01 | 2026-12-27T03:06:17.788549+00:00 | 40829 |
-| yahoo | NVDA | 2024-12-01 | 2026-01-01 | 2026-12-27T03:06:17.788549+00:00 | 41760 |
+| yahoo | AAPL | 2024-12-01 | 2026-01-01 | 2026-12-27T04:24:47.632158+00:00 | 41385 |
+| yahoo | MSFT | 2024-12-01 | 2026-01-01 | 2026-12-27T04:24:47.632158+00:00 | 40829 |
+| yahoo | NVDA | 2024-12-01 | 2026-01-01 | 2026-12-27T04:24:47.632158+00:00 | 41760 |
 
 One snapshot per ticker for the single `batch_id`; Silver `processed Bronze batch 3ba4ee…d22b`
 (the same ID passed by the job).
@@ -121,7 +127,7 @@ The signal logic is demonstrated below with synthetic Spark data instead.
 ## Inline Spark checks (synthetic rows, separate from the live tables)
 
 Run locally with `.venv-test/bin/python scripts/run_checks.py` (same `lib/bar_quality.py` code as
-the notebooks); the same checks are in `notebooks/04_inline_checks.py`. Full output:
+the notebooks); the same checks are in `04_inline_checks.py`. Full output:
 `evidence/inline_checks.txt`.
 
 ### Silver rules
@@ -165,8 +171,9 @@ Bars 1–200 rising 101→300, bars 201–400 falling 299→100, bars 401–600 
 
 ## Replay comparison
 
-Before (live run) and after replaying the saved batch `3ba4ee0d…d22b` through the job with
-`--replay_batch_id` (Bronze skipped Yahoo, Silver merged the same batch, Gold rebuilt):
+Before (live run `232689396446054`) and after replaying the saved batch `3ba4ee0d…d22b` through
+the job as run `735024966803670` with `--replay_batch_id` (Bronze verified the saved snapshot and
+skipped Yahoo, Silver re-merged the same batch, Gold rebuilt):
 
 | check | before | after | same |
 | --- | --- | --- | --- |
@@ -185,11 +192,11 @@ digests mean identical rows and order. The duplicate-key check after replay retu
 ## Files to rerun the checks
 
 * `scripts/run_checks.py` — inline Spark checks on synthetic rows (prints every table).
-* `notebooks/04_inline_checks.py` — the same checks as a Databricks notebook.
+* `04_inline_checks.py` — the same checks as a Databricks notebook.
 * `scripts/sql.py`, `scripts/gather_evidence.py`, `scripts/snapshot.py` — published-table queries,
   evidence collection, and replay digest comparison.
 * `tests/test_bar_quality.py` — 11 local pytest checks for the shared module (`pytest -q`).
-* `notebooks/lib/bar_quality.py` — the validation and crossover code under test.
+* `lib/bar_quality.py` — the validation and crossover code under test.
 
 ## Notes
 
@@ -214,5 +221,6 @@ The required files are at the repository root (there is no separate bundle copy)
 | Lake flow diagram | `lake-flow.md` (Mermaid) and `lake-flow.png` |
 
 Silver and Gold load `lib/bar_quality.py`, which is deployed next to the notebooks by the bundle.
-The catalog, schema and prefix used for the runs below live in the local gitignored `.env` (template
-in `.env.example`) and are not committed; the values are quoted here as part of the evidence.
+The catalog, prefix and schema used for the runs live in the local gitignored `.env` (template
+in `.env.example`) and are not committed; the catalog and prefix are quoted here as part of the
+evidence.
