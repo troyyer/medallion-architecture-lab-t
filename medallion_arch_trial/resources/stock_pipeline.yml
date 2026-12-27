@@ -1,0 +1,81 @@
+# Databricks job: Bronze -> Silver -> Gold for the Yahoo Finance bar pipeline.
+#
+# The same `catalog`, `schema`, and `prefix` reach every task. Bronze emits `batch_id` as a task
+# value; Silver reads it with `{{tasks.bronze.values.batch_id}}`. With `depends_on`, Silver does
+# not start unless Bronze succeeds, and Gold does not start unless Silver succeeds.
+#
+# Deploy and run (from the `medallion_arch_trial` folder):
+#   databricks bundle validate -t dev
+#   databricks bundle deploy -t dev
+#   databricks bundle run stock_pipeline -t dev --params "catalog=...,schema=...,prefix=...,start=...,end=..."
+#
+# Task parameters override the job-level parameters of the same name.
+resources:
+  jobs:
+    stock_pipeline:
+      name: "[${bundle.target}] Yahoo Finance stock bars"
+
+      parameters:
+        - name: catalog
+          default: main
+        - name: schema
+          default: default
+        - name: prefix
+          default: stock_lab
+        - name: symbols
+          default: "AAPL,MSFT,NVDA"
+        - name: start
+          default: "2025-01-02"
+        - name: end
+          default: "2026-01-01"
+        - name: inject_bad_bar
+          default: "no"
+        - name: run_storage_lab
+          default: "no"
+        - name: replay_batch_id
+          default: ""
+
+      environments:
+        - environment_key: stock_env
+          spec:
+            client: "3"
+            dependencies:
+              - "yfinance==1.9.0"
+
+      tasks:
+        - task_key: bronze
+          notebook_task:
+            notebook_path: ../notebooks/01_bronze.py
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              schema: "{{job.parameters.schema}}"
+              prefix: "{{job.parameters.prefix}}"
+              symbols: "{{job.parameters.symbols}}"
+              start: "{{job.parameters.start}}"
+              end: "{{job.parameters.end}}"
+          environment_key: stock_env
+
+        - task_key: silver
+          depends_on:
+            - task_key: bronze
+          notebook_task:
+            notebook_path: ../notebooks/02_silver.py
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              schema: "{{job.parameters.schema}}"
+              prefix: "{{job.parameters.prefix}}"
+              batch_id: "{{tasks.bronze.values.batch_id}}"
+              inject_bad_bar: "{{job.parameters.inject_bad_bar}}"
+              run_storage_lab: "{{job.parameters.run_storage_lab}}"
+          environment_key: stock_env
+
+        - task_key: gold
+          depends_on:
+            - task_key: silver
+          notebook_task:
+            notebook_path: ../notebooks/03_gold.py
+            base_parameters:
+              catalog: "{{job.parameters.catalog}}"
+              schema: "{{job.parameters.schema}}"
+              prefix: "{{job.parameters.prefix}}"
+          environment_key: stock_env

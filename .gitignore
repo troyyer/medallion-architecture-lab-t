@@ -1,1 +1,11 @@
 .idea/
+.DS_Store
+__pycache__/
+.pytest_cache/
+.vscode/
+.venv/
+.venv-test/
+.databricks/
+
+# Review submission archive (rebuilt from the sources above)
+medallion_arch_trial_submission.zip

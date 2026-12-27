@@ -2,20 +2,19 @@
 # MAGIC %md
 # MAGIC # Bronze: ingest stock snapshots
 # MAGIC Run on Databricks serverless compute to fetch daily bars from Yahoo Finance.
-# MAGIC Add `yfinance==1.9.0` to the notebook environment and keep `fetch_yahoo.py` alongside
-# MAGIC this notebook as a Python file. Copy the printed batch ID into Silver.
+# MAGIC Add `yfinance==1.9.0` to the notebook environment (the bundle job includes it) and keep
+# MAGIC `fetch_yahoo.py` alongside this notebook as a Python workspace file.
+# MAGIC When run from the job, the batch ID is passed to Silver through the task value
+# MAGIC `batch_id`; when run by hand, copy the printed batch ID into Silver.
 
 # COMMAND ----------
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
-for name, default in {
-    "catalog": active_catalog,
-    "schema": active_schema,
-    "prefix": "stock_lab",
-    "symbols": "AAPL,MSFT,NVDA",
-    "start": "",
-    "end": "",
-}.items():
-    dbutils.widgets.text(name, default)
+dbutils.widgets.text("catalog", active_catalog)
+dbutils.widgets.text("schema", active_schema)
+dbutils.widgets.text("prefix", "stock_lab")
+dbutils.widgets.text("symbols", "AAPL,MSFT,NVDA")
+dbutils.widgets.text("start", "")
+dbutils.widgets.text("end", "")
 
 # COMMAND ----------
 import re
@@ -29,7 +28,7 @@ if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", x) for x in (catalog, sch
     raise ValueError("Use letters, digits, underscores, or hyphens for catalog, schema, and prefix.")
 if catalog.lower() in {"hive_metastore", "spark_catalog"}:
     raise ValueError("Set the catalog widget to a writable Unity Catalog catalog from Catalog Explorer.")
-bronze = f"`{catalog}`.`{schema}`.`{prefix}_bronze`"
+bronze = f"`{catalog}`.`{schema}`.{prefix}_bronze"
 
 # COMMAND ----------
 page_fields = ("batch_id", "source", "symbol", "bar_interval", "requested_from",
@@ -56,10 +55,8 @@ try:
     import yfinance as yf
 except ModuleNotFoundError as exc:
     raise RuntimeError("Add yfinance==1.9.0 in Bronze's Environment pane and click Apply.") from exc
-try:
-    from fetch_yahoo import fetch_pages
-except ModuleNotFoundError as exc:
-    raise RuntimeError("Keep fetch_yahoo.py next to Bronze as a Python workspace file.") from exc
+# fetch_yahoo.py sits next to this notebook in the workspace folder.
+from fetch_yahoo import fetch_pages
 
 try:
     snapshots = fetch_pages(yf, symbols, start, end)
@@ -108,6 +105,10 @@ spark.sql(f"""
   ON t.batch_id = s.batch_id AND t.source = s.source AND t.symbol = s.symbol
   WHEN NOT MATCHED THEN INSERT *
 """)
+# Hand the batch ID to the next task. Silver reads this task value when `batch_id` is blank.
+dbutils.jobs.taskValues.set(key="batch_id", value=batch_id)
 print(f"Bronze batch ID for Silver: {batch_id}")
+print(f"Settings: catalog={catalog} schema={schema} prefix={prefix} symbols={','.join(symbols)} "
+      f"start={start} end(exclusive)={end}")
 display(spark.table(bronze).where(F.col("batch_id") == batch_id)
-        .select("source", "symbol", "requested_from", "requested_to_exclusive").orderBy("symbol"))
+        .select("source", "symbol", "requested_from", "requested_to_exclusive", "fetched_at").orderBy("symbol"))

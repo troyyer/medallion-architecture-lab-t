@@ -1,0 +1,58 @@
+
+### Silver inline: reasons per bar
+symbol | bar_date | volume | reject_reason | warning_reason
+AAPL | 2024-01-05 | 1000.0 |  | 
+AAPL | 2024-01-06 | 10.5 | weekend_session | 
+AAPL | 2024-01-08 | 1200.25 | fractional_volume | 
+AAPL | 2024-01-09 | 1200.0 |  | 
+AAPL | 2024-01-10 | 0.0 |  | zero_volume
+
+### Silver inline: accepted bars
+symbol | bar_date | volume
+AAPL | 2024-01-05 | 1000.0
+AAPL | 2024-01-09 | 1200.0
+AAPL | 2024-01-10 | 0.0
+warning_counts: {'zero_volume': 1}
+
+### Gold inline: monthly rollup from accepted bars
+symbol | bar_month | observed_sessions | total_volume | close_change_pct
+AAPL | 2024-01-01 | 3 | 2200.0 | 0.0
+
+### Silver inline: baseline before new rules, conflict among remaining rows
+bar_date | volume | reject_reason | warning_reason
+2024-01-13 | -5.5 | invalid_ohlcv | 
+2024-01-16 | 100.0 | conflicting_bar_key | 
+2024-01-16 | 200.0 | conflicting_bar_key | 
+2024-01-17 | 0.0 |  | zero_volume
+2024-01-17 | 0.5 | fractional_volume | 
+warning_counts (edge): {'zero_volume': 1}
+
+### Gold inline: warm-up sessions before the first possible signal (no events)
+session_number | bar_date | close | sma_50 | sma_200 | prev_sma_50 | prev_sma_200 | signal_type
+1 | 2020-01-06 | 101.0 | 101.0 | 101.0 |  |  | 
+50 | 2020-03-13 | 150.0 | 125.5 | 125.5 | 125.0 | 125.0 | 
+199 | 2020-10-08 | 299.0 | 274.5 | 200.0 | 273.5 | 199.5 | 
+200 | 2020-10-09 | 300.0 | 275.5 | 200.5 | 274.5 | 200.0 | 
+
+### Gold inline: crossover events
+symbol | bar_date | sma_50 | sma_200 | signal_type
+SYNTH | 2021-01-27 | 246.5 | 247.69 | death_cross
+SYNTH | 2021-11-03 | 153.5 | 152.31 | golden_cross
+
+### Gold inline: previous session for each event
+session_number | bar_date | close | sma_50 | sma_200 | prev_sma_50 | prev_sma_200 | signal_type
+277 | 2021-01-26 | 223.0 | 247.5 | 247.47 | 248.5 | 247.24 | 
+278 | 2021-01-27 | 222.0 | 246.5 | 247.69 | 247.5 | 247.47 | death_cross
+477 | 2021-11-02 | 177.0 | 152.5 | 152.53 | 151.5 | 152.76 | 
+478 | 2021-11-03 | 178.0 | 153.5 | 152.31 | 152.5 | 152.53 | golden_cross
+
+### Gold inline: session after each event stays strictly on the same side (no repeat)
+session_number | bar_date | close | sma_50 | sma_200 | prev_sma_50 | prev_sma_200 | signal_type
+279 | 2021-01-28 | 221.0 | 245.5 | 247.9 | 246.5 | 247.69 | 
+479 | 2021-11-04 | 179.0 | 154.5 | 152.1 | 153.5 | 152.31 | 
+
+### Gold inline: equality on bar 201 does not signal, bar 202 golden-crosses
+session_number | bar_date | close | sma_50 | sma_200 | prev_sma_50 | prev_sma_200 | signal_type
+200 | 2020-10-09 | 100.0 | 100.0 | 100.0 | 100.0 | 100.0 | 
+201 | 2020-10-12 | 100.0 | 100.0 | 100.0 | 100.0 | 100.0 | 
+202 | 2020-10-13 | 300.0 | 104.0 | 101.0 | 100.0 | 100.0 | golden_cross

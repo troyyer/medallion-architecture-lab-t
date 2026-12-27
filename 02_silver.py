@@ -1,25 +1,44 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # Silver: validate daily bars
-# MAGIC Use the same catalog, schema, and prefix as Bronze. Set `batch_id` to the value printed by Bronze.
-# MAGIC Rerun Silver with the same ID to replay the snapshot from the Bronze Delta table without calling Yahoo.
+# MAGIC Use the same catalog, schema, and prefix as Bronze. Set `batch_id` to the value printed by
+# MAGIC Bronze; in the bundle job it is read from Bronze's task value automatically. Rerun Silver
+# MAGIC with the same ID to replay the snapshot from the Bronze Delta table without calling Yahoo.
+# MAGIC
+# MAGIC Quality rules, in order: baseline row checks, weekend session, fractional volume, then
+# MAGIC conflicts among the remaining bars. Accepted zero-volume bars stay in Silver with a warning.
 
 # COMMAND ----------
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
-for name, default in {
-    "catalog": active_catalog,
-    "schema": active_schema,
-    "prefix": "stock_lab",
-    "batch_id": "",
-}.items():
-    dbutils.widgets.text(name, default)
+dbutils.widgets.text("catalog", active_catalog)
+dbutils.widgets.text("schema", active_schema)
+dbutils.widgets.text("prefix", "stock_lab")
+dbutils.widgets.text("batch_id", "")
 dbutils.widgets.dropdown("inject_bad_bar", "yes", ["yes", "no"])
 dbutils.widgets.dropdown("run_storage_lab", "no", ["yes", "no"])
 
 # COMMAND ----------
+import os
 import re
+import sys
 
-from pyspark.sql import functions as F, Window
+from pyspark.sql import functions as F
+
+# Shared validation and crossover logic. In the Databricks bundle the module is
+# lib/bar_quality.py next to the notebook under the workspace root ("/Workspace/..."); when the
+# notebooks sit at the repository root, it is medallion_arch_trial/notebooks/lib/bar_quality.py.
+_notebook_path = (
+    dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+)
+for _root in ("/Workspace", ""):
+    for _lib in (
+        os.path.join(os.path.dirname(_root + _notebook_path), "lib"),
+        os.path.join(os.path.dirname(_root + _notebook_path), "medallion_arch_trial", "notebooks", "lib"),
+    ):
+        if os.path.isdir(_lib) and _lib not in sys.path:
+            sys.path.insert(0, _lib)
+import bar_quality as q  # noqa: E402
+
 
 catalog, schema, prefix = (dbutils.widgets.get(k).strip() for k in ("catalog", "schema", "prefix"))
 if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", x) for x in (catalog, schema, prefix)):
@@ -33,6 +52,12 @@ def table(suffix):
 bronze, silver, quarantine = (table(s) for s in ("bronze", "silver", "quarantine"))
 batch_id = dbutils.widgets.get("batch_id").strip()
 if not batch_id:
+    # Driver/job handoff: Bronze writes the batch ID as its task value.
+    try:
+        batch_id = str(dbutils.jobs.taskValues.get(taskKey="bronze", key="batch_id")).strip()
+    except Exception:
+        batch_id = ""
+if not batch_id:
     raise ValueError("Set the batch_id widget to the ID printed by Bronze.")
 inject_bad_bar = dbutils.widgets.get("inject_bad_bar") == "yes"
 if not spark.catalog.tableExists(bronze):
@@ -40,29 +65,18 @@ if not spark.catalog.tableExists(bronze):
 batch = spark.table(bronze).where(F.col("batch_id") == batch_id)
 if not batch.take(1):
     raise ValueError(f"Batch {batch_id!r} not found in {bronze}. Copy the ID printed by Bronze.")
+print(f"Processing Bronze batch {batch_id}")
 
 # COMMAND ----------
 # MAGIC %md
 # MAGIC ## Classify and quarantine
 # MAGIC Collapse exact duplicates. Reject malformed records, dates outside the requested range,
-# MAGIC invalid OHLCV, and competing valid values for the same key in the batch.
-# MAGIC The optional negative-volume test leaves Bronze unchanged.
+# MAGIC invalid OHLCV, weekend Yahoo `1d` sessions, and fractional-volume Yahoo `1d` bars.
+# MAGIC Detect competing valid values for the same key in the batch. One reason per rejected row.
+# MAGIC The optional negative-volume probe leaves Bronze unchanged.
 
 # COMMAND ----------
-prices = ("open", "high", "low", "close", "volume")
-bar_schema = "array<struct<date:string,open:double,high:double,low:double,close:double,volume:double>>"
-key = ("source", "symbol", "bar_interval", "bar_date")
-columns = (*key, *prices)
-
-bars = (
-    batch.withColumn("record", F.explode_outer(F.from_json("payload", bar_schema)))
-    .select("source", "symbol", "bar_interval", "requested_from", "requested_to_exclusive",
-            F.col("record").isNull().alias("missing_record"),
-            F.col("record.date").alias("raw_date"),
-            *(F.col(f"record.{name}").alias(name) for name in prices))
-    .withColumn("bar_date", F.expr("try_cast(raw_date AS DATE)"))
-)
-
+bars = q.parse_bars(batch)
 if inject_bad_bar:
     probe = batch.orderBy("source", "symbol").limit(1).select(
         "source", F.lit("__DQ_TEST__").alias("symbol"), "bar_interval",
@@ -75,38 +89,14 @@ if inject_bad_bar:
     )
     bars = bars.unionByName(probe)
 
-finite = " AND ".join(f"abs({name}) <= 1.7976931348623157E308D" for name in prices)
-valid = f"""
-  {finite}
-  AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND volume >= 0
-  AND high >= greatest(open, close, low)
-  AND low <= least(open, close, high)
-"""
-classified = bars.dropDuplicates().withColumn(
-    "reject_reason",
-    F.when(F.col("missing_record"), F.lit("missing_or_unparseable_record"))
-     .when(~F.coalesce(F.expr("""
-         raw_date = CAST(bar_date AS STRING)
-         AND bar_date >= CAST(requested_from AS DATE)
-         AND bar_date < CAST(requested_to_exclusive AS DATE)
-     """), F.lit(False)), F.lit("invalid_session_date"))
-     .when(~F.coalesce(F.expr(valid), F.lit(False)), F.lit("invalid_ohlcv"))
-)
-classified = classified.withColumn(
-    "valid_versions",
-    F.sum(F.col("reject_reason").isNull().cast("int")).over(Window.partitionBy(*key)),
-).withColumn(
-    "reject_reason",
-    F.when(F.col("reject_reason").isNull() & (F.col("valid_versions") > 1),
-           F.lit("conflicting_bar_key")).otherwise(F.col("reject_reason"))
-)
+classified = q.classify(bars)
+accepted = q.accepted_bars(classified)
+rejected = q.rejected_bars(classified, batch_id)
+warnings = q.warning_counts(classified)
 
-accepted = classified.where("reject_reason IS NULL").select(*columns)
-rejected = classified.where("reject_reason IS NOT NULL").select(
-    *columns, "raw_date", "reject_reason", F.lit(batch_id).alias("batch_id"),
-)
 display(accepted.groupBy("source", "symbol").count().orderBy("source", "symbol"))
-display(rejected.groupBy("reject_reason").count())
+display(rejected.groupBy("reject_reason").count().orderBy("reject_reason"))
+print(f"Batch {batch_id} warning counts: {warnings}")
 missing_symbols = batch.select("source", "symbol").distinct().join(
     accepted.select("source", "symbol").distinct(), ["source", "symbol"], "left_anti"
 ).take(10)
@@ -145,19 +135,21 @@ CREATE TABLE IF NOT EXISTS {silver} (
 """)
 properties = {row.key.lower() for row in spark.sql(f"SHOW TBLPROPERTIES {silver}").collect()}
 if "delta.constraints.valid_ohlcv" not in properties:
-    spark.sql(f"ALTER TABLE {silver} ADD CONSTRAINT valid_ohlcv CHECK ({valid})")
+    spark.sql(f"ALTER TABLE {silver} ADD CONSTRAINT valid_ohlcv CHECK ({q.VALID_OHLCV})")
 
 accepted.createOrReplaceTempView("lab_accepted_bars")
-match = " AND ".join(f"t.`{name}` = s.`{name}`" for name in key)
+match = " AND ".join(f"t.`{name}` = s.`{name}`" for name in q.KEY)
 spark.sql(f"""
   MERGE INTO {silver} t USING lab_accepted_bars s ON {match}
   WHEN MATCHED THEN UPDATE SET *
   WHEN NOT MATCHED THEN INSERT *
 """)
 stored = spark.table(silver)
-assert not stored.groupBy(*key).count().where("count > 1").take(1)
+assert not stored.groupBy(*q.KEY).count().where("count > 1").take(1)
 assert not stored.where("symbol = '__DQ_TEST__'").take(1)
 print(f"Silver rows across all batches: {stored.count()}")
+print(f"Batch {batch_id}: accepted {accepted.count()} rows, quarantined {rejected.count()} rows, "
+      f"warnings {warnings}")
 
 if inject_bad_bar:
     try:
@@ -183,7 +175,7 @@ if inject_bad_bar:
 
 # COMMAND ----------
 if dbutils.widgets.get("run_storage_lab") == "yes":
-    snapshot = stored.join(accepted.select(*key), list(key), "left_semi").select(*columns).withColumn(
+    snapshot = stored.join(accepted.select(*q.KEY), list(q.KEY), "left_semi").select(*q.COLUMNS).withColumn(
         "bar_month", F.trunc("bar_date", "month")
     )
     month = snapshot.agg(F.min("bar_month")).first()[0]
@@ -194,7 +186,7 @@ if dbutils.widgets.get("run_storage_lab") == "yes":
         source STRING, symbol STRING, bar_interval STRING, bar_date DATE,
         open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, bar_month DATE
     """
-    split = F.pmod(F.xxhash64(*key), F.lit(4))
+    split = F.pmod(F.xxhash64(*q.KEY), F.lit(4))
     for target, partition in ((plain, ""), (partitioned, "PARTITIONED BY (bar_month)")):
         spark.sql(f"DROP TABLE IF EXISTS {target}")
         spark.sql(f"CREATE TABLE {target} ({scratch_ddl}) USING DELTA {partition}")
