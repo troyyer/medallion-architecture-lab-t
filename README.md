@@ -1,52 +1,120 @@
-# Yahoo Finance stock bars with Spark and Delta Lake
+# Yahoo Finance stock bars: Bronze → Silver → Gold (Databricks)
 
-## What is medallion architecture?
+A Databricks pipeline that downloads daily Yahoo Finance bars, validates them, quarantines
+rejects, and publishes a monthly rollup plus daily golden/death crossover signals.
 
-Medallion architecture organizes data into three layers. Each layer has a different job: keep a copy of what arrived, make the data reliable, then shape it for a specific use. In this lab, each layer writes to managed Delta tables in Databricks.
+## Layout
 
-![Yahoo Finance data flows into Bronze snapshots, then Silver daily bars, then Gold monthly summaries.](docs/images/medallion-flow.svg)
-
-| Layer | What it does in this lab |
+| Path | What it is |
 | --- | --- |
-| **Bronze: capture** | Fetch daily bars from Yahoo Finance and store one snapshot per ticker in the batch. Keep the batch ID so you can replay the same input later without fetching it again. |
-| **Silver: clean and validate** | Parse the snapshots into daily rows, remove exact duplicates, and check dates, prices, and volume. Valid bars go into Silver; rejected rows go into a separate quarantine table with a reason. |
-| **Gold: summarize** | Roll up the accepted daily bars by ticker and month. Use the resulting table to compare observed trading sessions, price ranges, trading volume, and the change from the first available close to the last. |
+| `00_driver.py` | One runnable entry point: runs Bronze, passes its `batch_id` to Silver, then runs Gold. |
+| `01_bronze.py` | Fetches Yahoo daily bars into `<prefix>_bronze` and sets the `batch_id` task value. |
+| `02_silver.py` | Validates the batch, writes rejects to `<prefix>_quarantine`, merges accepted bars into `<prefix>_silver`, reports `zero_volume` warnings. |
+| `03_gold.py` | Rebuilds `<prefix>_gold_monthly` and `<prefix>_gold_crossovers` from Silver only. |
+| `04_inline_checks.py` | Synthetic-row Spark checks of the Silver rules and Gold crossover math (not the live tables). |
+| `fetch_yahoo.py` | Yahoo Finance snapshot downloader (kept next to Bronze). |
+| `lib/bar_quality.py` | Shared PySpark validation and crossover logic used by Silver, Gold and the checks. |
+| `databricks.yml` | Databricks bundle with the `stock_pipeline` job (`bronze → silver → gold`, `depends_on`). |
+| `job_stock_pipeline.yml` | The same job definition as a standalone YAML file. |
+| `config.py`, `.env.example` | Local settings helper and template; real values live in the gitignored `.env`. |
+| `scripts/run_checks.py` | Runs the inline checks on local Spark and prints every table. |
+| `scripts/sql.py`, `scripts/gather_evidence.py`, `scripts/snapshot.py` | Helpers that query the published tables and compare replay snapshots. |
+| `tests/test_bar_quality.py` | pytest (local Spark) checks for the shared module. |
+| `evidence.md` | Run settings, published-table checks, replay comparison, inline check output. |
+| `lake-flow.md` (+ rendered PNG) | Lake flow diagram with traced examples. |
 
-For example, a daily bar that passes validation contributes to the monthly summary. The lab’s optional test bar has negative volume, so Silver records it in quarantine and Gold never sees it.
+## Setup and launch
 
-![A valid AAPL bar goes to Silver and contributes to Gold; the negative-volume test bar goes to quarantine.](docs/images/silver-quality-check.svg)
+Prerequisites: a Databricks workspace with a writable Unity Catalog schema (the running user needs
+`USE CATALOG`, `USE SCHEMA`, `CREATE TABLE` there), and the Databricks CLI authenticated
+(`databricks auth login` or `~/.databrickscfg`).
 
-[Databricks guide to medallion architecture](https://docs.databricks.com/aws/en/lakehouse/medallion)
+1. Copy `.env.example` to `.env` (gitignored) and set your own values:
 
-## Run on Databricks Free Edition
+   ```bash
+   cp .env.example .env
+   # LAB_CATALOG=<catalog>
+   # LAB_SCHEMA=<your writable schema>
+   # LAB_PREFIX=stock_lab_dq
+   # DATABRICKS_WAREHOUSE_ID=<your SQL warehouse id>
+   ```
 
-New to Databricks? [Sign up for Databricks Free Edition](https://signup.databricks.com/?provider=DB_FREE_TIER&utm_source=github&utm_medium=video&utm_campaign=DataExpert) to run this lab in your own workspace.
+2. Deploy and run from the repository root:
 
-Bronze downloads daily bars from Yahoo Finance on Databricks serverless compute. It needs `yfinance` and outbound access to Yahoo. [Free Edition limits outbound access](https://docs.databricks.com/aws/en/getting-started/free-edition-limitations), and Yahoo can throttle requests.
+   ```bash
+   set -a; . ./.env; set +a
+   databricks bundle validate -t dev
+   databricks bundle deploy -t dev
+   databricks bundle run stock_pipeline -t dev -- \
+     --catalog "$LAB_CATALOG" --schema "$LAB_SCHEMA" --prefix "$LAB_PREFIX" \
+     --symbols AAPL,MSFT,NVDA --start 2024-12-01 --end 2026-01-01 \
+     --inject_bad_bar no --run_storage_lab no
+   ```
 
-1. Open this repo in a Databricks Git folder. If you are setting up the files individually, [import Bronze, Silver, and Gold as notebooks](https://docs.databricks.com/aws/en/notebooks/notebook-export-import) and keep [`fetch_yahoo.py`](fetch_yahoo.py) in the same folder as a [Python workspace file](https://docs.databricks.com/aws/en/files/workspace-modules).
-2. Select **Serverless** compute. In Bronze's [Environment pane](https://docs.databricks.com/aws/en/compute/serverless/dependencies), add `yfinance==1.9.0` under **Dependencies** and click **Apply**. Silver and Gold don't need this dependency.
-3. Run the first Python cell in each notebook to show its widgets. Use the same `catalog`, `schema`, and `prefix` throughout. The defaults are the active catalog and schema and the prefix `stock_lab`. Choose a Unity Catalog schema where you can create tables, and use a unique prefix if you share the schema.
-4. Run the notebooks in order:
+   The bundle uploads the root notebooks to the workspace and the job points at them; `lib/bar_quality.py`
+   and `fetch_yahoo.py` sit next to the notebooks in the uploaded folder. The job tasks share one
+   serverless environment (`stock_env`, `yfinance==1.9.0`).
 
-| Notebook | What to do | Managed Delta tables |
-| --- | --- | --- |
-| [Bronze](01_bronze.py) | Run all cells to fetch Yahoo Finance data. Copy the printed batch ID. | `<prefix>_bronze` |
-| [Silver](02_silver.py) | Paste that ID into `batch_id` and run all cells to validate the bars, quarantine rejects, and merge valid rows. | `<prefix>_silver`, `<prefix>_quarantine` |
-| [Gold](03_gold.py) | Run all cells to rebuild the monthly summary from Silver. | `<prefix>_gold_monthly` |
+* `--start` / `--end`: UTC-excluded end date. The run needs at least 201 accepted trading sessions
+  per ticker to produce a crossover; the default 90-day range is too short, so pick ~13+ months
+  (the example yields 271 sessions per ticker).
+* `--replay_batch_id <batch_id>`: replay Silver and Gold from the saved Bronze snapshot without
+  calling Yahoo.
 
-Bronze defaults to AAPL, MSFT, and NVDA over the last 90 calendar days, excluding the current New York date. Edit `symbols` to change the comma-separated ticker list. For a fixed range, set `start` to `2025-01-27` and `end` to `2025-02-08` (exclusive). The downloader uses `Close` without yfinance's automatic OHLC adjustment.
+### Run it from a notebook instead
 
-To replay a snapshot, rerun Silver with the same `batch_id`, then rerun Gold. You don't need another Yahoo request. Silver keeps one row per source, ticker, interval, and date. Replaying an older batch can restore older values for overlapping keys. Silver reports tickers with no accepted bars but does not check market-calendar coverage. By default, it also quarantines a test row with negative volume and shows that Delta rejects a direct invalid write. Set `inject_bad_bar` to `no` to skip both demos.
+Open the deployed `00_driver` (or this repo's `00_driver.py` in a Git folder), set the widgets
+(`catalog`, `schema`, `prefix`, `symbols`, `start`, `end`, and optionally a saved `batch_id` to
+replay), and run all cells. The driver calls `./01_bronze`, reads the `batch_id` task value
+(falling back to Bronze's JSON result), calls `./02_silver` with it, then `./03_gold`. A failed
+stage raises and later stages do not run. Add `yfinance==1.9.0` to the notebook environment for the
+download.
 
-Gold reports observed session count, price range, total volume, and the percentage change from the first to the last available close in each month. A month can be partial, and the price change excludes dividends.
+### Tables
 
-Check the [yfinance usage notice](https://pypi.org/project/yfinance/) and Yahoo's terms before sharing the data.
+| Table | Contents |
+| --- | --- |
+| `<prefix>_bronze` | Raw Yahoo snapshots, one row per ticker per download, with `batch_id`. |
+| `<prefix>_silver` | Accepted bars, one row per `(source, symbol, bar_interval, bar_date)`, with a Delta `valid_ohlcv` CHECK. |
+| `<prefix>_quarantine` | Rejected bars with `reject_reason` and `batch_id`; replaced for the replayed batch. |
+| `<prefix>_gold_monthly` | Monthly rollup from Silver (observed sessions, volume, price range, close change). |
+| `<prefix>_gold_crossovers` | Golden/death cross events with `sma_50`, `sma_200`, `signal_type`. Published even when empty. |
 
-## Compare file layouts (optional)
+## Silver rules (in order)
 
-In Silver, set `run_storage_lab` to `yes` and rerun the notebook. It drops and rebuilds `<prefix>_bench_plain` and `<prefix>_bench_month` using the selected batch's accepted bars. Use a dedicated lab prefix.
+1. Exact-duplicate collapse.
+2. Baseline: `missing_or_unparseable_record`, `invalid_session_date`, `invalid_ohlcv`.
+3. `weekend_session`: a Yahoo `1d` bar dated Saturday or Sunday.
+4. `fractional_volume`: nonnegative finite Yahoo `1d` volume with a fractional part (zero and whole
+   doubles pass).
+5. `conflicting_bar_key`: more than one remaining valid version for the same bar key.
 
-Compare active file counts and bytes before and after `OPTIMIZE`, then inspect the physical plans for the same month filter on both layouts. The notebook checks that the layouts contain identical rows. Automatic compaction can leave `OPTIMIZE` with nothing to merge. If your workspace does not allow `OPTIMIZE`, leave the exercise off.
+One reason per rejected row. An accepted Yahoo `1d` bar with `volume = 0` stays in Silver. The
+`zero_volume` warning count is reported for the batch even when it is 0.
 
-References: [Delta constraints](https://docs.databricks.com/aws/en/tables/constraints) and [`OPTIMIZE`](https://docs.databricks.com/aws/en/sql/language-manual/delta-optimize).
+## Gold crossovers
+
+Partition by `(source, symbol, bar_interval)`, order by `bar_date`, and take `avg(close)` over the
+last 50 and 200 observed sessions including the current bar. Compare the current session with the
+previous observed session: `golden_cross` when the previous `sma_50 <= sma_200` and the current
+`sma_50 > sma_200`; `death_cross` when the previous `sma_50 >= sma_200` and the current
+`sma_50 < sma_200`. Both averages must exist on both sessions, so the first possible signal is the
+201st session. Equality on the current session does not signal, and no partial windows are used.
+Gold rebuilds both tables from Silver on every run, so reruns with unchanged Silver give identical
+rows.
+
+## Notes
+
+* The catalog/schema/prefix used for the evidence run are in the local `.env`, not in the committed
+  code. The evidence in `evidence.md` was collected from the student's writable Unity Catalog
+  schema (`main.default` is not writable by this user).
+* `databricks.yml` has no workspace host or user name; those come from your CLI profile.
+
+## Local checks
+
+```bash
+uv venv -p 3.12 .venv-test
+uv pip install -p .venv-test/bin/python "pyspark==3.5.3" pytest
+.venv-test/bin/python -m pytest tests -q          # 11 tests
+.venv-test/bin/python scripts/run_checks.py       # inline checks with printed tables
+```

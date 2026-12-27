@@ -1,0 +1,10 @@
+{
+  "silver_count": "813",
+  "silver_digest": "c51333c9da885df3d1584f2e01105aff1c35ccf066bf13e7e6b9ea870ebaee86",
+  "quarantine_batch_count": "0",
+  "quarantine_batch_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "gold_monthly_count": "39",
+  "gold_monthly_digest": "89f9525afa3d5713dc71c10f3e67063c1b9bd83ee67e6e2e367fc04f851c7385",
+  "gold_crossovers_count": "0",
+  "gold_crossovers_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

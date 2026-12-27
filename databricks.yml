@@ -1,0 +1,15 @@
+# Declarative Automation Bundle: deploys the stock_pipeline job in job_stock_pipeline.yml.
+# The workspace host and identity come from your Databricks CLI profile (`databricks auth login`
+# or ~/.databrickscfg), not from this file.
+bundle:
+  name: stock_bars_lab
+
+include:
+  - job_stock_pipeline.yml
+
+targets:
+  dev:
+    mode: development
+    default: true
+  prod:
+    mode: production
